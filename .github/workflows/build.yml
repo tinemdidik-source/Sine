@@ -1,0 +1,627 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tulis proyek Android
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.cinematiceditor"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.cinematiceditor"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              lint {
+                  abortOnError = false
+              }
+          }
+
+          dependencies {
+              val media3 = "1.3.1"
+              implementation("androidx.media3:media3-common:$media3")
+              implementation("androidx.media3:media3-exoplayer:$media3")
+              implementation("androidx.media3:media3-effect:$media3")
+              implementation("androidx.media3:media3-transformer:$media3")
+              implementation("androidx.media3:media3-ui:$media3")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Cinematic Editor"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/cinematiceditor
+          cat > app/src/main/java/com/example/cinematiceditor/CinematicEffect.kt <<'EOF_FILE'
+          package com.example.cinematiceditor
+
+          import android.content.Context
+          import android.opengl.GLES20
+          import androidx.media3.common.GlEffect
+          import androidx.media3.common.GlShaderProgram
+          import androidx.media3.common.VideoFrameProcessingException
+          import androidx.media3.common.util.GlProgram
+          import androidx.media3.common.util.GlUtil
+          import androidx.media3.common.util.Size
+          import androidx.media3.effect.SingleFrameGlShaderProgram
+
+          class CinematicEffect(private val state: FocusState) : GlEffect {
+              override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+                  CinematicProgram(state, useHdr)
+          }
+
+          private const val VERTEX = """
+          attribute vec4 aFramePosition;
+          varying vec2 vTexSamplingCoord;
+          void main() {
+            gl_Position = aFramePosition;
+            vTexSamplingCoord = aFramePosition.xy * 0.5 + 0.5;
+          }
+          """
+
+          private const val FRAGMENT = """
+          precision highp float;
+          uniform sampler2D uTexSampler;
+          varying vec2 vTexSamplingCoord;
+          uniform vec2 uFocus;
+          uniform float uAspect;
+          uniform float uRadius;
+          uniform float uSharp;
+          void main() {
+            vec2 p = vTexSamplingCoord;
+            vec2 d = (p - uFocus) * vec2(uAspect, 1.0);
+            float dist = length(d);
+            float amount = smoothstep(uSharp, uSharp + 0.30, dist);
+            float r = uRadius * amount;
+            if (r < 0.0005) {
+              gl_FragColor = texture2D(uTexSampler, p);
+              return;
+            }
+            vec4 sum = vec4(0.0);
+            float wsum = 0.0;
+            for (int i = 0; i < 40; i++) {
+              float fi = float(i);
+              float rr = sqrt((fi + 0.5) / 40.0);
+              float a = fi * 2.39996323;
+              vec2 off = vec2(cos(a) / uAspect, sin(a)) * rr * r;
+              vec4 c = texture2D(uTexSampler, p + off);
+              float lum = max(max(c.r, c.g), c.b);
+              float w = 1.0 + 2.0 * pow(lum, 6.0);
+              sum += c * w;
+              wsum += w;
+            }
+            gl_FragColor = sum / wsum;
+          }
+          """
+
+          private class CinematicProgram(
+              private val state: FocusState,
+              useHdr: Boolean
+          ) : SingleFrameGlShaderProgram(useHdr) {
+
+              private val program = GlProgram(VERTEX, FRAGMENT)
+              private var aspect = 1f
+
+              init {
+                  program.setBufferAttribute(
+                      "aFramePosition",
+                      GlUtil.getNormalizedCoordinateBounds(),
+                      GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+                  )
+              }
+
+              override fun configure(inputWidth: Int, inputHeight: Int): Size {
+                  aspect = inputWidth.toFloat() / inputHeight.toFloat()
+                  return Size(inputWidth, inputHeight)
+              }
+
+              override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+                  try {
+                      val (fx, fy) = state.focusAt(presentationTimeUs / 1000)
+                      program.use()
+                      program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+                      program.setFloatsUniform("uFocus", floatArrayOf(fx, fy))
+                      program.setFloatUniform("uAspect", aspect)
+                      program.setFloatUniform("uRadius", state.blurRadius())
+                      program.setFloatUniform("uSharp", state.sharpArea)
+                      program.bindAttributesAndUniforms()
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                  } catch (e: GlUtil.GlException) {
+                      throw VideoFrameProcessingException(e)
+                  }
+              }
+
+              override fun release() {
+                  super.release()
+                  try {
+                      program.delete()
+                  } catch (e: GlUtil.GlException) {
+                      throw VideoFrameProcessingException(e)
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/cinematiceditor
+          cat > app/src/main/java/com/example/cinematiceditor/FocusState.kt <<'EOF_FILE'
+          package com.example.cinematiceditor
+
+          data class FocusKey(val timeMs: Long, val x: Float, val y: Float, val transitionMs: Long)
+
+          /** Status fokus yang dibaca langsung oleh shader di setiap frame (preview dan ekspor). */
+          class FocusState {
+              @Volatile var keys: List<FocusKey> = emptyList()
+              @Volatile var aperture: Float = 2.8f      // f-stop
+              @Volatile var sharpArea: Float = 0.15f    // radius area tajam (satuan tinggi frame)
+
+              /** Posisi fokus (x, y) pada waktu tertentu. y = 0 di bawah, 1 di atas (konvensi GL). */
+              fun focusAt(timeMs: Long): Pair<Float, Float> {
+                  val k = keys
+                  if (k.isEmpty()) return Pair(0.5f, 0.5f)
+                  if (timeMs <= k[0].timeMs) return Pair(k[0].x, k[0].y)
+                  for (i in 0 until k.size - 1) {
+                      val a = k[i]
+                      val b = k[i + 1]
+                      if (timeMs < b.timeMs) {
+                          val start = maxOf(a.timeMs, b.timeMs - b.transitionMs)
+                          if (timeMs <= start) return Pair(a.x, a.y)
+                          val f = (timeMs - start).toFloat() / (b.timeMs - start).toFloat()
+                          val s = f * f * (3f - 2f * f)   // smoothstep: rack focus halus
+                          return Pair(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s)
+                      }
+                  }
+                  val last = k.last()
+                  return Pair(last.x, last.y)
+              }
+
+              /** Radius blur maksimum (satuan tinggi frame), makin kecil f makin besar. */
+              fun blurRadius(): Float = 0.049f / aperture
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/cinematiceditor
+          cat > app/src/main/java/com/example/cinematiceditor/MainActivity.kt <<'EOF_FILE'
+          package com.example.cinematiceditor
+
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.view.MotionEvent
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.media3.common.Effect
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MimeTypes
+          import androidx.media3.common.Player
+          import androidx.media3.common.audio.AudioProcessor
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.transformer.Composition
+          import androidx.media3.transformer.EditedMediaItem
+          import androidx.media3.transformer.Effects
+          import androidx.media3.transformer.ExportException
+          import androidx.media3.transformer.ExportResult
+          import androidx.media3.transformer.ProgressHolder
+          import androidx.media3.transformer.Transformer
+          import androidx.media3.ui.PlayerView
+          import java.io.File
+          import kotlin.math.pow
+
+          class MainActivity : Activity() {
+
+              private val state = FocusState()
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var player: ExoPlayer
+              private lateinit var playerView: PlayerView
+              private lateinit var overlay: FocusOverlay
+              private lateinit var seek: SeekBar
+              private lateinit var info: TextView
+              private lateinit var apertureLabel: TextView
+              private lateinit var transitionLabel: TextView
+              private lateinit var sharpLabel: TextView
+              private var videoUri: Uri? = null
+              private var scrubbing = false
+              private var transitionMs = 500L
+              private var transformer: Transformer? = null
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      val d = player.duration
+                      if (d > 0 && !scrubbing) seek.progress = (player.currentPosition * 1000 / d).toInt()
+                      overlay.invalidate()
+                      handler.postDelayed(this, 100)
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  player = ExoPlayer.Builder(this).build()
+                  player.setVideoEffects(listOf<Effect>(CinematicEffect(state)))
+                  player.repeatMode = Player.REPEAT_MODE_ALL
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(12), dp(32), dp(12), dp(12))
+                  }
+
+                  val pick = Button(this).apply {
+                      text = "Pilih video"
+                      setOnClickListener { pickVideo() }
+                  }
+                  root.addView(pick)
+
+                  playerView = PlayerView(this).apply {
+                      useController = false
+                      player = this@MainActivity.player
+                      setBackgroundColor(Color.BLACK)
+                  }
+                  overlay = FocusOverlay(this)
+                  val frame = FrameLayout(this)
+                  frame.addView(playerView, FrameLayout.LayoutParams(-1, -1))
+                  frame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+                  root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  info = TextView(this).apply { text = "Pilih video, lalu ketuk objek untuk menaruh titik fokus." }
+                  root.addView(info)
+
+                  seek = SeekBar(this).apply { max = 1000 }
+                  seek.setOnSeekBarChangeListener(listener(
+                      onStart = { scrubbing = true },
+                      onStop = { scrubbing = false }
+                  ) { p, fromUser ->
+                      if (fromUser) {
+                          val d = player.duration
+                          if (d > 0) player.seekTo(d * p / 1000)
+                      }
+                  })
+                  root.addView(seek)
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val play = Button(this).apply {
+                      text = "Play/Pause"
+                      setOnClickListener { if (player.isPlaying) player.pause() else player.play() }
+                  }
+                  val clear = Button(this).apply {
+                      text = "Hapus fokus"
+                      setOnClickListener { state.keys = emptyList(); refresh() }
+                  }
+                  val export = Button(this).apply {
+                      text = "Ekspor"
+                      setOnClickListener { exportVideo() }
+                  }
+                  row.addView(play, LinearLayout.LayoutParams(0, -2, 1f))
+                  row.addView(clear, LinearLayout.LayoutParams(0, -2, 1f))
+                  row.addView(export, LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(row)
+
+                  apertureLabel = TextView(this)
+                  root.addView(apertureLabel)
+                  val ap = SeekBar(this).apply { max = 100; progress = 35 }
+                  ap.setOnSeekBarChangeListener(listener { p, _ ->
+                      state.aperture = 1.4f * (16f / 1.4f).pow(p / 100f)
+                      apertureLabel.text = String.format("Aperture: f/%.1f", state.aperture)
+                      redraw()
+                  })
+                  root.addView(ap)
+                  state.aperture = 1.4f * (16f / 1.4f).pow(0.35f)
+                  apertureLabel.text = String.format("Aperture: f/%.1f", state.aperture)
+
+                  sharpLabel = TextView(this)
+                  root.addView(sharpLabel)
+                  val sh = SeekBar(this).apply { max = 35; progress = 10 }
+                  sh.setOnSeekBarChangeListener(listener { p, _ ->
+                      state.sharpArea = 0.05f + p / 100f
+                      sharpLabel.text = String.format("Area tajam: %d%%", (state.sharpArea * 100).toInt())
+                      redraw()
+                  })
+                  root.addView(sh)
+                  state.sharpArea = 0.15f
+                  sharpLabel.text = "Area tajam: 15%"
+
+                  transitionLabel = TextView(this)
+                  root.addView(transitionLabel)
+                  val tr = SeekBar(this).apply { max = 30; progress = 5 }
+                  tr.setOnSeekBarChangeListener(listener { p, _ ->
+                      transitionMs = p * 100L
+                      transitionLabel.text = String.format("Durasi pindah fokus (rack focus): %.1f dtk", transitionMs / 1000f)
+                  })
+                  root.addView(tr)
+                  transitionLabel.text = "Durasi pindah fokus (rack focus): 0.5 dtk"
+
+                  setContentView(ScrollView(this).apply {
+                      isFillViewport = true
+                      addView(root, ViewGroup.LayoutParams(-1, -1))
+                  })
+                  handler.post(tick)
+              }
+
+              private fun listener(
+                  onStart: () -> Unit = {},
+                  onStop: () -> Unit = {},
+                  change: (Int, Boolean) -> Unit
+              ) = object : SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) = change(p, fromUser)
+                  override fun onStartTrackingTouch(sb: SeekBar?) = onStart()
+                  override fun onStopTrackingTouch(sb: SeekBar?) = onStop()
+              }
+
+              private fun pickVideo() {
+                  val i = Intent(Intent.ACTION_GET_CONTENT).apply {
+                      type = "video/*"
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                  }
+                  startActivityForResult(i, 1)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      val uri = data?.data ?: return
+                      videoUri = uri
+                      state.keys = emptyList()
+                      player.setMediaItem(MediaItem.fromUri(uri))
+                      player.prepare()
+                      player.play()
+                      refresh()
+                  }
+              }
+
+              /** Area video yang tampil di dalam view (letterbox dihitung). */
+              private fun videoRect(w: Int, h: Int): RectF? {
+                  val vs = player.videoSize
+                  if (vs.width == 0 || vs.height == 0 || w == 0 || h == 0) return null
+                  val va = vs.width * vs.pixelWidthHeightRatio / vs.height
+                  val viewA = w.toFloat() / h
+                  return if (va > viewA) {
+                      val dh = w / va
+                      val oy = (h - dh) / 2f
+                      RectF(0f, oy, w.toFloat(), oy + dh)
+                  } else {
+                      val dw = h * va
+                      val ox = (w - dw) / 2f
+                      RectF(ox, 0f, ox + dw, h.toFloat())
+                  }
+              }
+
+              private fun onTapVideo(x: Float, y: Float, w: Int, h: Int) {
+                  if (videoUri == null) return
+                  val r = videoRect(w, h) ?: return
+                  val nx = (x - r.left) / r.width()
+                  val ny = (y - r.top) / r.height()
+                  if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return
+                  val t = player.currentPosition
+                  val list = state.keys.filter { Math.abs(it.timeMs - t) > 150 }.toMutableList()
+                  list.add(FocusKey(t, nx, 1f - ny, transitionMs))
+                  list.sortBy { it.timeMs }
+                  state.keys = list
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val k = state.keys
+                  info.text = if (k.isEmpty()) "Belum ada titik fokus. Ketuk objek di video."
+                  else "Titik fokus: " + k.joinToString(", ") { String.format("%.1fs", it.timeMs / 1000f) }
+                  redraw()
+              }
+
+              private fun redraw() {
+                  if (videoUri != null) player.seekTo(player.currentPosition)
+              }
+
+              private fun exportVideo() {
+                  val uri = videoUri
+                  if (uri == null) {
+                      Toast.makeText(this, "Pilih video dulu", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  if (transformer != null) return
+                  player.pause()
+                  val snap = FocusState().also {
+                      it.keys = state.keys
+                      it.aperture = state.aperture
+                      it.sharpArea = state.sharpArea
+                  }
+                  val out = File(cacheDir, "cinematic_" + System.currentTimeMillis() + ".mp4")
+                  val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+                      .setEffects(Effects(emptyList<AudioProcessor>(), listOf<Effect>(CinematicEffect(snap))))
+                      .build()
+                  val t = Transformer.Builder(this)
+                      .setVideoMimeType(MimeTypes.VIDEO_H264)
+                      .addListener(object : Transformer.Listener {
+                          override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                              transformer = null
+                              saveToGallery(out)
+                          }
+
+                          override fun onError(
+                              composition: Composition,
+                              exportResult: ExportResult,
+                              exportException: ExportException
+                          ) {
+                              transformer = null
+                              info.text = "Ekspor gagal: " + exportException.message
+                          }
+                      })
+                      .build()
+                  transformer = t
+                  t.start(edited, out.absolutePath)
+                  val holder = ProgressHolder()
+                  handler.post(object : Runnable {
+                      override fun run() {
+                          val cur = transformer ?: return
+                          val st = cur.getProgress(holder)
+                          if (st != Transformer.PROGRESS_STATE_NOT_STARTED) info.text = "Mengekspor... " + holder.progress + "%"
+                          handler.postDelayed(this, 500)
+                      }
+                  })
+              }
+
+              private fun saveToGallery(file: File) {
+                  info.text = "Menyimpan ke galeri..."
+                  Thread {
+                      try {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+                              put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                              put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CinematicEditor")
+                              put(MediaStore.Video.Media.IS_PENDING, 1)
+                          }
+                          val dst = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                          if (dst != null) {
+                              contentResolver.openOutputStream(dst)?.use { o ->
+                                  file.inputStream().use { it.copyTo(o) }
+                              }
+                              values.clear()
+                              values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                              contentResolver.update(dst, values, null, null)
+                          }
+                          file.delete()
+                          runOnUiThread { info.text = "Selesai. Tersimpan di Movies/CinematicEditor" }
+                      } catch (e: Exception) {
+                          runOnUiThread { info.text = "Gagal menyimpan: " + e.message }
+                      }
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  transformer?.cancel()
+                  player.release()
+                  super.onDestroy()
+              }
+
+              private inner class FocusOverlay(ctx: Context) : android.view.View(ctx) {
+                  private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.YELLOW
+                      style = Paint.Style.STROKE
+                      strokeWidth = dp(2).toFloat()
+                  }
+
+                  override fun onTouchEvent(e: MotionEvent): Boolean {
+                      if (e.action == MotionEvent.ACTION_UP) onTapVideo(e.x, e.y, width, height)
+                      return true
+                  }
+
+                  override fun onDraw(canvas: Canvas) {
+                      if (state.keys.isEmpty()) return
+                      val r = videoRect(width, height) ?: return
+                      val (fx, fy) = state.focusAt(player.currentPosition)
+                      val cx = r.left + fx * r.width()
+                      val cy = r.top + (1f - fy) * r.height()
+                      val s = dp(32).toFloat()
+                      canvas.drawRect(cx - s, cy - s, cx + s, cy + s, paint)
+                  }
+              }
+          }
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CinematicEditor"
+          include(":app")
+          EOF_FILE
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CinematicEditor-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CinematicEditor-source
+          path: |
+            app
+            build.gradle.kts
+            settings.gradle.kts
+            gradle.properties
